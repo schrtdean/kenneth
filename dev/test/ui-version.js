@@ -1,0 +1,94 @@
+// 리치 본체의 새 버전 알림: apiVersion(원본의 src/version.js와 비교), 홈의 안내 줄, [설정 → 사이트]의 버전
+// node ui-version.js
+const { chromium } = require('/opt/npm-tools/node_modules/playwright');
+const nodeCrypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const { execSync, execFileSync } = require('child_process');
+const BASE = 'http://127.0.0.1:8787/';
+const WORKER = '/home/claude/rp-cf/worker';
+const SHOTS = __dirname + '/shots';
+const results = [];
+const check = (name, cond, extra) => { results.push(!!cond); console.log((cond ? '통과 ' : '실패 ') + name + (!cond && extra !== undefined ? '  ' + JSON.stringify(extra).slice(0, 400) : '')); };
+const api = (fn, ...args) => fetch(BASE + 'api', { method: 'POST', body: JSON.stringify({ fn, args }) }).then(r => r.json()).then(j => { if (!j.ok) throw new Error(j.error); return j.value; });
+const signup = async (handle, pw) => { const salt = nodeCrypto.randomBytes(16).toString('base64'); return (await api('apiSignup', { handle, invite: 'lychee-test-invite-2026', salt, it: 600000, proof: nodeCrypto.pbkdf2Sync(pw, Buffer.from(salt, 'base64'), 600000, 32, 'sha256').toString('base64') })).token; };
+// 서버에 적어 둔 확인 결과를 지웁니다(6시간을 기다리지 않게)
+const forget = () => execSync('npx wrangler d1 execute DB --local -c .wrangler-test.toml --command "DELETE FROM meta WHERE k = \'upstream_version\'"', { cwd: WORKER, stdio: 'ignore' });
+
+(async () => {
+  const mine = /VERSION = '([\d.]+)'/.exec(fs.readFileSync(path.join(WORKER, 'src/version.js'), 'utf8'))[1];
+  let body = '', status = 200, hits = 0;
+  const srv = http.createServer((req, res) => { hits++; res.writeHead(status, { 'content-type': 'text/plain' }); res.end(body); });
+  await new Promise(r => srv.listen(8796, '127.0.0.1', r));
+  const upstream = v => { body = `// 설명\nexport const VERSION = '${v}';\n// 내용 해시: 0\n`; };
+  const vars = path.join(WORKER, '.dev.vars');
+  const varsOld = fs.readFileSync(vars, 'utf8');
+  fs.writeFileSync(vars, varsOld.trimEnd() + '\nDEV_VERSION_URL=http://127.0.0.1:8796/src/version.js\n');
+  process.on('exit', () => fs.writeFileSync(vars, varsOld));
+  execFileSync('bash', [path.join(__dirname, 'reset.sh')], { stdio: 'ignore' });
+  const t = await signup('johndoe', 'pw-johndoe-1');
+
+  upstream(mine);
+  let v = await api('apiVersion', t);
+  check('같은 버전이면 새 버전 아님', v.current === mine && v.latest === mine && !v.newer, v);
+  check('업데이트 방법은 원본 저장소의 설명', /^https:\/\/github\.com\/[^/]+\/[^/]+#61-/.test(v.how), v);
+  upstream('9999.1.2');
+  const n = hits;
+  v = await api('apiVersion', t);
+  check('받은 버전은 한동안 다시 받지 않음', hits === n && !v.newer, v);
+  forget(); v = await api('apiVersion', t);
+  check('원본이 더 높으면 새 버전', v.newer && v.latest === '9999.1.2', v);
+  forget(); upstream('2020.1.1'); v = await api('apiVersion', t);
+  check('원본이 더 낮으면 새 버전 아님', !v.newer && v.latest === '2020.1.1', v);
+  forget(); status = 404; v = await api('apiVersion', t);
+  check('원본을 받지 못하면 조용히(오류 없음)', !v.newer && v.latest === '', v);
+  forget(); status = 200; body = '<html>아님</html>'; v = await api('apiVersion', t);
+  check('버전 파일이 아니면 무시', !v.newer && v.latest === '', v);
+  check('로그인해야 확인', await api('apiVersion', 'x').then(() => false, () => true));
+
+  const b = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+  const errors = [];
+  const open = async vp => {
+    const c = await b.newContext(Object.assign({ deviceScaleFactor: 2, serviceWorkers: 'block' }, vp));
+    await c.addInitScript(x => { localStorage.setItem('rp.token', x); localStorage.setItem('rp.installTipClosed', '1'); }, t);
+    const p = await c.newPage();
+    p.on('pageerror', e => errors.push(String(e)));
+    return p;
+  };
+  const shown = (p, on) => p.waitForFunction(x => !!document.querySelector('.update-tip') === x, on, { timeout: 15000 }).then(() => true, () => false);
+  forget(); upstream('9999.1.2');
+  const A = await open({ viewport: { width: 1200, height: 800 } });
+  await A.goto(BASE); await A.waitForSelector('#feed');
+  check('홈에 새 버전 안내', await shown(A, true) && /9999\.1\.2/.test(await A.textContent('.update-tip')) && /권장/.test(await A.textContent('.update-tip')));
+  check('안내가 화면 안에 보임', await A.$eval('.update-tip', e => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && document.elementFromPoint(r.left + 30, r.top + r.height / 2).closest('.update-tip') === e; }));
+  check('[업데이트 방법]은 새 창으로 원본 설명', await A.$eval('.update-tip a', a => a.target === '_blank' && /#61-/.test(a.href)));
+  fs.mkdirSync(SHOTS, { recursive: true });
+  await A.screenshot({ path: SHOTS + '/version-home.png' });
+  const M = await open({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true });
+  await M.goto(BASE); await M.waitForSelector('#feed'); await shown(M, true);
+  check('휴대폰: 가로로 넘치지 않음', await M.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await M.screenshot({ path: SHOTS + '/version-home-mobile.png' });
+  await A.click('[data-act="update-tip-close"]');
+  await A.reload(); await A.waitForSelector('#feed'); await A.waitForTimeout(4500);
+  check('닫으면 같은 버전은 다시 알리지 않음', !(await A.$('.update-tip')));
+  await A.goto(BASE + '#/settings'); await A.reload();
+  await A.click('[data-set="site"]');
+  await A.waitForFunction(() => /9999/.test((document.querySelector('#version-state') || {}).textContent || ''));
+  const st = await A.textContent('#version-state');
+  check('설정 → 사이트: 현재 버전과 새 버전', st.includes(mine) && /권장/.test(st), st);
+  await A.$eval('#version-state', e => e.scrollIntoView({ block: 'center' }));
+  await A.screenshot({ path: SHOTS + '/version-settings.png' });
+  forget(); upstream('9999.1.3');
+  await A.goto(BASE + '#/'); await A.reload(); await A.waitForSelector('#feed');
+  check('더 새 버전이 나오면 다시 알림', await shown(A, true) && /9999\.1\.3/.test(await A.textContent('.update-tip')));
+  forget(); upstream(mine);
+  await A.reload(); await A.waitForSelector('#feed'); await A.waitForTimeout(4500);
+  check('최신이면 안내 없음', !(await A.$('.update-tip')));
+  check('오류 없음', errors.length === 0, errors);
+  await b.close();
+  srv.close();
+  const ok = results.filter(Boolean).length;
+  console.log(`${ok}/${results.length} 통과`);
+  process.exit(ok === results.length ? 0 : 1);
+})().catch(e => { console.error(e); process.exit(1); });
